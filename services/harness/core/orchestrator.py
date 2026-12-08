@@ -435,7 +435,7 @@ class AgentOrchestrator:
             yield ("done", result)
             return
 
-        active_child: tuple[str, ToolContext, _ChildUsageRecorder] | None = None
+        active_children: list[tuple[str, ToolContext, _ChildUsageRecorder]] = []
         active_route: _ChildUsageRecorder | None = None
         usage_recorded = False
         settled = False
@@ -522,111 +522,175 @@ class AgentOrchestrator:
             pending: dict[str, Any] | None = None
             model_used = provider.name
             stopped_reason = ""
-            for agent_id in planned:
-                remaining_tokens = reservation.reserved - usage["estimated_tokens"]
-                if remaining_tokens <= 0:
-                    stopped_reason = "token"
-                    await ledger.append(
-                        "agent.skipped", agent=agent_id, reason="remaining_token_budget<=0"
-                    )
-                    break
 
-                child_ctx = self._child_context(ctx)
-                limits = RunLimits(
-                    parent_run_id=ctx.run_id,
-                    token_budget=remaining_tokens,
-                    tool_call_budget=max(0, MAX_ROOT_TOOL_CALLS - usage["tool_calls"]),
-                    parent_tool_calls=usage["tool_calls"],
-                )
-                await ledger.append("agent.start", agent=agent_id, run_id=child_ctx.run_id)
-                yield (
-                    "agent",
-                    {"type": "agent", "event": {"type": "agent.start", "agent": agent_id,
-                                                  "run_id": child_ctx.run_id}},
-                )
-                child_provider = _ChildUsageRecorder(provider)
-                active_child = (agent_id, child_ctx, child_provider)
-                try:
-                    async with aclosing(self._child_events(
-                        agent_id,
-                        message,
-                        child_ctx,
-                        provider=child_provider,
-                        limits=limits,
-                        stream=stream and len(planned) == 1,
-                    )) as child_events:
-                        async for kind, payload in child_events:
+            # 寒暄即答：路由已在同一调用内产出回答，跳过闲聊专家（2 次 LLM → 1 次）。
+            if planned == ["chitchat"] and decision.answer:
+                status = "completed"
+                answer = decision.answer
+            else:
+                if self._can_run_parallel(planned):
+                    # 多专家并行：仅限无审批风险的组合，预算均分，两个专家并发执行。
+                    remaining_tokens = reservation.reserved - usage["estimated_tokens"]
+                    remaining_tools = max(0, MAX_ROOT_TOOL_CALLS - usage["tool_calls"])
+                    per_tokens = remaining_tokens // len(planned)
+                    per_tools = remaining_tools // len(planned)
+                    if per_tokens <= 0:
+                        stopped_reason = "token"
+                        for agent_id in planned:
+                            await ledger.append(
+                                "agent.skipped", agent=agent_id, reason="remaining_token_budget<=0"
+                            )
+                    else:
+                        childs: list[tuple[str, ToolContext, _ChildUsageRecorder]] = []
+                        for agent_id in planned:
+                            child_ctx = self._child_context(ctx)
+                            child_provider = _ChildUsageRecorder(provider)
+                            limits = RunLimits(
+                                parent_run_id=ctx.run_id,
+                                token_budget=per_tokens,
+                                tool_call_budget=per_tools,
+                                parent_tool_calls=usage["tool_calls"],
+                            )
+                            await ledger.append("agent.start", agent=agent_id, run_id=child_ctx.run_id)
+                            yield (
+                                "agent",
+                                {"type": "agent", "event": {"type": "agent.start", "agent": agent_id,
+                                                              "run_id": child_ctx.run_id}},
+                            )
+                            childs.append((agent_id, child_ctx, child_provider))
+                            active_children.append((agent_id, child_ctx, child_provider))
+                        results = await asyncio.gather(*(
+                            self._delegate_one(agent_id, message, child_ctx, child_provider, limits)
+                            for agent_id, child_ctx, child_provider in childs
+                        ))
+                        active_children.clear()
+                        for (agent_id, _child_ctx, _child_provider), (summary, child) in zip(childs, results):
+                            _merge_usage(usage, child.usage)
+                            model_used = str(child.evidence.get("model") or model_used)
+                            summaries.append(summary)
+                            await ledger.append(
+                                "agent.end", agent=agent_id, run_id=child.run_id, status=child.status,
+                                tool_calls_count=child.tool_calls_count, latency_ms=child.usage["latency_ms"],
+                            )
+                            yield (
+                                "agent",
+                                {"type": "agent", "event": {"type": "agent.end", "agent": agent_id,
+                                                              "run_id": child.run_id, "status": child.status}},
+                            )
+                            if child.status not in _CHILD_OK_STATUSES:
+                                stopped_reason = child.status
+                else:
+                    for agent_id in planned:
+                        remaining_tokens = reservation.reserved - usage["estimated_tokens"]
+                        if remaining_tokens <= 0:
+                            stopped_reason = "token"
+                            await ledger.append(
+                                "agent.skipped", agent=agent_id, reason="remaining_token_budget<=0"
+                            )
+                            break
+
+                        child_ctx = self._child_context(ctx)
+                        limits = RunLimits(
+                            parent_run_id=ctx.run_id,
+                            token_budget=remaining_tokens,
+                            tool_call_budget=max(0, MAX_ROOT_TOOL_CALLS - usage["tool_calls"]),
+                            parent_tool_calls=usage["tool_calls"],
+                        )
+                        await ledger.append("agent.start", agent=agent_id, run_id=child_ctx.run_id)
+                        yield (
+                            "agent",
+                            {"type": "agent", "event": {"type": "agent.start", "agent": agent_id,
+                                                          "run_id": child_ctx.run_id}},
+                        )
+                        child_provider = _ChildUsageRecorder(provider)
+                        active_children.append((agent_id, child_ctx, child_provider))
+                        try:
+                            async with aclosing(self._child_events(
+                                agent_id,
+                                message,
+                                child_ctx,
+                                provider=child_provider,
+                                limits=limits,
+                                stream=stream and len(planned) == 1,
+                            )) as child_events:
+                                async for kind, payload in child_events:
+                                    if kind == "done":
+                                        child = payload
+                                    else:
+                                        yield (kind, payload)
+                        except Exception as exc:
+                            logger.warning("子 Agent 运行异常 agent=%s exception_type=%s", agent_id,
+                                           type(exc).__name__)
+                            child = await self._failed_child_result(
+                                agent_id,
+                                child_ctx,
+                                observed_usage=child_provider.usage,
+                                observed_model=child_provider.model,
+                            )
+
+                        child = self._normalize_child_result(child)
+                        _merge_usage(usage, child.usage)
+                        active_children.clear()
+                        model_used = str(child.evidence.get("model") or model_used)
+                        summary = AgentRunSummary(
+                            agent=agent_id,
+                            run_id=child.run_id,
+                            status=child.status,
+                            answer=child.answer,
+                            evidence=child.evidence,
+                        )
+                        summaries.append(summary)
+                        await ledger.append(
+                            "agent.end", agent=agent_id, run_id=child.run_id, status=child.status,
+                            tool_calls_count=child.tool_calls_count, latency_ms=child.usage["latency_ms"],
+                        )
+                        yield (
+                            "agent",
+                            {"type": "agent", "event": {"type": "agent.end", "agent": agent_id,
+                                                          "run_id": child.run_id, "status": child.status}},
+                        )
+
+                        if child.status == "pending_approval":
+                            pending = dict(child.pending or {})
+                            pending["run_id"] = child.run_id
+                            break
+                        if child.status not in _CHILD_OK_STATUSES:
+                            stopped_reason = child.status
+                            break
+
+                if pending is not None:
+                    status = "pending_approval"
+                    answer = next(item.answer for item in reversed(summaries)
+                                  if item.status == "pending_approval")
+                elif len(planned) == 1 and summaries:
+                    status, answer = self._single_status(summaries[0], stopped_reason)
+                elif not summaries:
+                    status = "budget_exceeded" if stopped_reason == "token" else "degraded"
+                    answer = RUN_BUDGET_EXCEEDED_MESSAGE if status == "budget_exceeded" else _SAFE_ERROR_MESSAGE
+                elif not any(item.status in _CHILD_OK_STATUSES for item in summaries):
+                    status = "degraded"
+                    answer = _SAFE_ERROR_MESSAGE
+                elif len(summaries) == len(planned) and all(
+                    item.status == "completed" for item in summaries
+                ):
+                    if self._can_run_parallel(planned):
+                        # 无审批风险组合（纯查询，已并行）：确定性拼接，省一次合成调用。
+                        status = "completed"
+                        answer = self._deterministic_answer(planned, summaries)
+                    else:
+                        # 含业务意图组合（如售后）：保留 LLM 合成，保证回答质量与语气。
+                        synthesis_messages = self._synthesis_messages(message, history, summaries)
+                        async for kind, payload in self._synthesize(
+                            provider, synthesis_messages, summaries, planned, usage, reservation, stream
+                        ):
                             if kind == "done":
-                                child = payload
+                                outcome = payload
                             else:
                                 yield (kind, payload)
-                except Exception as exc:
-                    logger.warning("子 Agent 运行异常 agent=%s exception_type=%s", agent_id,
-                                   type(exc).__name__)
-                    child = await self._failed_child_result(
-                        agent_id,
-                        child_ctx,
-                        observed_usage=child_provider.usage,
-                        observed_model=child_provider.model,
-                    )
-
-                child = self._normalize_child_result(child)
-                _merge_usage(usage, child.usage)
-                active_child = None
-                model_used = str(child.evidence.get("model") or model_used)
-                summary = AgentRunSummary(
-                    agent=agent_id,
-                    run_id=child.run_id,
-                    status=child.status,
-                    answer=child.answer,
-                    evidence=child.evidence,
-                )
-                summaries.append(summary)
-                await ledger.append(
-                    "agent.end", agent=agent_id, run_id=child.run_id, status=child.status,
-                    tool_calls_count=child.tool_calls_count, latency_ms=child.usage["latency_ms"],
-                )
-                yield (
-                    "agent",
-                    {"type": "agent", "event": {"type": "agent.end", "agent": agent_id,
-                                                  "run_id": child.run_id, "status": child.status}},
-                )
-
-                if child.status == "pending_approval":
-                    pending = dict(child.pending or {})
-                    pending["run_id"] = child.run_id
-                    break
-                if child.status not in _CHILD_OK_STATUSES:
-                    stopped_reason = child.status
-                    break
-
-            if pending is not None:
-                status = "pending_approval"
-                answer = next(item.answer for item in reversed(summaries)
-                              if item.status == "pending_approval")
-            elif len(planned) == 1 and summaries:
-                status, answer = self._single_status(summaries[0], stopped_reason)
-            elif not summaries:
-                status = "budget_exceeded" if stopped_reason == "token" else "degraded"
-                answer = RUN_BUDGET_EXCEEDED_MESSAGE if status == "budget_exceeded" else _SAFE_ERROR_MESSAGE
-            elif not any(item.status in _CHILD_OK_STATUSES for item in summaries):
-                status = "degraded"
-                answer = _SAFE_ERROR_MESSAGE
-            elif len(summaries) == len(planned) and all(
-                item.status == "completed" for item in summaries
-            ):
-                synthesis_messages = self._synthesis_messages(message, history, summaries)
-                async for kind, payload in self._synthesize(
-                    provider, synthesis_messages, summaries, planned, usage, reservation, stream
-                ):
-                    if kind == "done":
-                        outcome = payload
-                    else:
-                        yield (kind, payload)
-                status, answer, model_used = outcome.status, outcome.answer, outcome.model
-            else:
-                status = "degraded"
-                answer = self._deterministic_answer(planned, summaries)
+                        status, answer, model_used = outcome.status, outcome.answer, outcome.model
+                else:
+                    status = "degraded"
+                    answer = self._deterministic_answer(planned, summaries)
 
             context = build_context_usage(
                 system=SYNTHESIS_SYSTEM,
@@ -669,9 +733,7 @@ class AgentOrchestrator:
             if active_route is not None:
                 _merge_usage(usage, active_route.usage)
                 active_route = None
-            if active_child is not None:
-                await self._merge_interrupted_child(usage, *active_child)
-                active_child = None
+            await self._merge_active_children(usage, active_children)
             try:
                 await append_terminal("cancelled")
                 await record_root_usage("cancelled")
@@ -689,13 +751,12 @@ class AgentOrchestrator:
         finally:
             if active_route is not None:
                 _merge_usage(usage, active_route.usage)
-            if active_child is not None:
-                try:
-                    await self._merge_interrupted_child(usage, *active_child)
-                except BaseException as exc:
-                    if primary_error is None:
-                        raise
-                    logger.warning("中断子运行用量恢复失败 exception_type=%s", type(exc).__name__)
+            try:
+                await self._merge_active_children(usage, active_children)
+            except BaseException as exc:
+                if primary_error is None:
+                    raise
+                logger.warning("中断子运行用量恢复失败 exception_type=%s", type(exc).__name__)
             await settle_root_quota()
 
         yield ("done", result)
@@ -744,6 +805,68 @@ class AgentOrchestrator:
                     yield ("delta", event)
                 else:
                     yield (event_type, event)
+
+    async def _delegate_one(
+        self,
+        agent_id: str,
+        message: str,
+        child_ctx: ToolContext,
+        child_provider: _ChildUsageRecorder,
+        limits: RunLimits,
+    ) -> tuple[AgentRunSummary, AgentRunResult]:
+        """并行运行单个专家（非流式），返回归一化后的 summary 与 child 结果。"""
+        try:
+            async with aclosing(self._child_events(
+                agent_id,
+                message,
+                child_ctx,
+                provider=child_provider,
+                limits=limits,
+                stream=False,
+            )) as child_events:
+                child: AgentRunResult | None = None
+                async for kind, payload in child_events:
+                    if kind == "done":
+                        child = payload
+        except Exception as exc:
+            logger.warning("子 Agent 运行异常 agent=%s exception_type=%s", agent_id,
+                           type(exc).__name__)
+            child = await self._failed_child_result(
+                agent_id,
+                child_ctx,
+                observed_usage=child_provider.usage,
+                observed_model=child_provider.model,
+            )
+        if child is None:
+            child = await self._failed_child_result(
+                agent_id,
+                child_ctx,
+                observed_usage=child_provider.usage,
+                observed_model=child_provider.model,
+            )
+        child = self._normalize_child_result(child)
+        summary = AgentRunSummary(
+            agent=agent_id,
+            run_id=child.run_id,
+            status=child.status,
+            answer=child.answer,
+            evidence=child.evidence,
+        )
+        return summary, child
+
+    def _can_run_parallel(self, planned: list[str]) -> bool:
+        """仅当存在 ≥2 个专家且无任何审批风险工具时并行，避免并发下多审批交互。"""
+        if len(planned) < 2:
+            return False
+        for agent_id in planned:
+            definition = self.agents.get(agent_id)
+            if definition is None:
+                return False
+            for tool_name in definition.manifest.allowed_tools:
+                tool = self.runtime.registry.get(tool_name)
+                if tool is not None and tool.policy.requires_approval:
+                    return False
+        return True
 
     async def _synthesize(
         self,
@@ -881,6 +1004,16 @@ class AgentOrchestrator:
             provider_id=ctx.provider_id,
             provider_model=ctx.provider_model,
         )
+
+    async def _merge_active_children(
+        self,
+        usage: dict[str, int],
+        active_children: list[tuple[str, ToolContext, _ChildUsageRecorder]],
+    ) -> None:
+        """合并所有仍在途子运行的已观察用量并清空跟踪列表。"""
+        while active_children:
+            agent_id, child_ctx, recorder = active_children.pop()
+            await self._merge_interrupted_child(usage, agent_id, child_ctx, recorder)
 
     async def _merge_interrupted_child(
         self,

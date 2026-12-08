@@ -737,9 +737,15 @@ class FailoverProvider(LLMProvider):
 
 def build_provider(redis: Any) -> LLMProvider:
     settings = get_settings()
-    # 主模型两者齐备才启用；缺任一配置都退回离线规划器，
-    # 保证本地演示、CI 与回归测试不依赖外部网络和 API Key。
+    # 主模型两者齐备才启用；缺任一配置时，生产环境必须 fail-closed 退回固定话术转人工，
+    # 而不是关键词规划器（它会误选 after_sales_draft 等写工具）。仅 dev/CI 保留离线规划器。
     if not (settings.llm_base_url and settings.llm_api_key):
+        if settings.env.strip().lower() != "dev":
+            logger.error(
+                "生产环境未配置 LLM 端点，客服降级为固定话术（fail-closed），"
+                "请检查 LLM_BASE_URL / LLM_API_KEY"
+            )
+            return CannedProvider()
         logger.info("未配置模型端点，使用离线确定性规划器")
         return DeterministicPlanner()
 

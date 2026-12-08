@@ -247,10 +247,13 @@ def _use_fake_ledger(monkeypatch):
     monkeypatch.setattr(orchestrator_module, "TraceLedger", _FakeLedger)
 
 
-def _route(agent_ids, *, confidence=0.9, usage=None, latency_ms=0):
+def _route(agent_ids, *, confidence=0.9, usage=None, latency_ms=0, answer=None):
+    payload = {"agents": list(agent_ids), "confidence": confidence, "reason": "意图匹配"}
+    if answer is not None:
+        payload["answer"] = answer
     return Decision(
         kind="final",
-        content=json.dumps({"agents": list(agent_ids), "confidence": confidence, "reason": "意图匹配"}),
+        content=json.dumps(payload),
         model="fake",
         usage=usage or {},
         latency_ms=latency_ms,
@@ -463,6 +466,74 @@ async def test_mixed_intent_runs_two_agents_serially_then_synthesizes(monkeypatc
     assert env.provider.inputs[-1][2] == []
     assert len(env.memory.append_calls) == 2
     assert len(env.usage_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_chitchat_route_returns_instant_answer_without_expert_call(monkeypatch):
+    env = _setup(
+        monkeypatch,
+        [_route(["chitchat"], answer="你好！请问有什么可以帮你？")],
+    )
+
+    result = await env.orchestrator.run("你好", env.ctx, provider=env.provider)
+
+    assert result.status == "completed"
+    assert result.answer == "你好！请问有什么可以帮你？"
+    assert result.agent_runs == []
+    assert env.provider.order == ["route"]
+    assert env.provider.calls == 1
+    assert len(env.usage_calls) == 1
+
+
+class _ParallelProvider(LLMProvider):
+    name = "fake-parallel"
+
+    async def decide(self, system, messages, tools):
+        if "顾客请求路由器" in system:
+            return _route(["presales", "inventory"])
+        # 让两个专家的 decide 实际挂起交错，证明它们被并发调度（真实 provider 是网络 I/O）。
+        await asyncio.sleep(0)
+        if "售前顾问" in system:
+            return _final("售前建议")
+        return _final("有货")
+
+    async def decide_stream(self, system, messages, tools):
+        yield await self.decide(system, messages, tools)
+
+
+@pytest.mark.asyncio
+async def test_parallel_experts_run_concurrently_without_synthesis(monkeypatch):
+    provider = _ParallelProvider()
+    env = _setup(monkeypatch, [], provider=provider)
+    seen_limits: list[RunLimits] = []
+    concurrent = 0
+    max_concurrent = 0
+    original = env.runtime.run_delegated
+
+    async def tracked_run_delegated(skill_name, user_message, ctx, *, provider, limits):
+        nonlocal concurrent, max_concurrent
+        concurrent += 1
+        max_concurrent = max(max_concurrent, concurrent)
+        seen_limits.append(limits)
+        try:
+            return await original(skill_name, user_message, ctx, provider=provider, limits=limits)
+        finally:
+            concurrent -= 1
+
+    monkeypatch.setattr(env.runtime, "run_delegated", tracked_run_delegated)
+
+    result = await env.orchestrator.run("推荐一款有货的耳机", env.ctx, provider=provider)
+
+    # 无审批组合（presales+inventory）并行执行，且不追加 LLM 合成（确定性拼接）。
+    assert result.status == "completed"
+    assert result.answer == "已根据您的问题分别处理：\n- 售前顾问：售前建议\n- 库存助手：有货"
+    assert [item.agent for item in result.agent_runs] == ["presales", "inventory"]
+    assert max_concurrent == 2
+    # 预算均分：两个专家各得一半 token / 工具预算，且不重置共享工具上限。
+    assert seen_limits[0].token_budget == seen_limits[1].token_budget
+    assert seen_limits[0].tool_call_budget == 4
+    assert seen_limits[1].tool_call_budget == 4
+    assert all(limits.parent_run_id == "root-run" for limits in seen_limits)
 
 
 @pytest.mark.asyncio
@@ -1556,6 +1627,14 @@ async def test_root_context_and_usage_aggregate_route_children_and_synthesis(mon
             }, latency_ms=9),
         ],
         history=history,
+    )
+    # 预留足够 token 预算，聚焦验证 route+子运行+合成的用量聚合，而非卡在预算边界。
+    import harness.core.runtime as runtime_module
+
+    monkeypatch.setattr(
+        runtime_module,
+        "settings",
+        SimpleNamespace(agent_run_token_budget=2_000, agent_user_daily_token_quota=100_000),
     )
     captured = []
     import harness.core.orchestrator as orchestrator_module
