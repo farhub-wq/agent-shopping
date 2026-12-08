@@ -339,29 +339,29 @@ class OpenAICompatibleProvider(LLMProvider):
         ) as response:
             response.raise_for_status()
             async for line in response.aiter_lines():
-                    if not line.startswith("data:"):
-                        continue
-                    data = line[len("data:") :].strip()
-                    if data == "[DONE]":
-                        break
-                    try:
-                        chunk = json.loads(data)
-                    except ValueError:
-                        # 偶发的非 JSON 心跳行直接跳过，不中断流。
-                        continue
-                    # 声明 include_usage 后，最后一块带 usage 且无 choices，单独收下。
-                    if chunk.get("usage"):
-                        usage = chunk["usage"]
-                    content_delta, tool_deltas = _openai_stream_delta(chunk)
-                    if content_delta:
-                        content_parts.append(content_delta)
-                        yield Decision(kind="delta", content=content_delta)
-                    for index, name_delta, args_delta in tool_deltas:
-                        entry = tool_parts.setdefault(index, ["", ""])
-                        if name_delta:
-                            entry[0] = name_delta
-                        if args_delta:
-                            entry[1] += args_delta
+                if not line.startswith("data:"):
+                    continue
+                data = line[len("data:") :].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(data)
+                except ValueError:
+                    # 偶发的非 JSON 心跳行直接跳过，不中断流。
+                    continue
+                # 声明 include_usage 后，最后一块带 usage 且无 choices，单独收下。
+                if chunk.get("usage"):
+                    usage = chunk["usage"]
+                content_delta, tool_deltas = _openai_stream_delta(chunk)
+                if content_delta:
+                    content_parts.append(content_delta)
+                    yield Decision(kind="delta", content=content_delta)
+                for index, name_delta, args_delta in tool_deltas:
+                    entry = tool_parts.setdefault(index, ["", ""])
+                    if name_delta:
+                        entry[0] = name_delta
+                    if args_delta:
+                        entry[1] += args_delta
         latency_ms = int((time.perf_counter() - started) * 1000)
         if tool_parts:
             # 组装成伪 message 交给 parse_decision 统一校验（单个 → tool，多个 → plan）。
@@ -489,36 +489,36 @@ class AnthropicProvider(LLMProvider):
         ) as response:
             response.raise_for_status()
             async for line in response.aiter_lines():
-                    if not line.startswith("data:"):
-                        continue
-                    try:
-                        event = json.loads(line[len("data:") :].strip())
-                    except ValueError:
-                        continue
-                    event_type = event.get("type")
-                    if event_type == "content_block_start":
-                        block = event.get("content_block") or {}
-                        if block.get("type") == "text":
-                            text_parts.append(block.get("text") or "")
-                        elif block.get("type") == "tool_use":
-                            tool_blocks[event.get("index", 0)] = {
-                                "name": block.get("name") or "",
-                                "args": "",
-                            }
-                    elif event_type == "content_block_delta":
-                        delta = event.get("delta") or {}
-                        if delta.get("type") == "text_delta":
-                            part = delta.get("text") or ""
-                            text_parts.append(part)
-                            yield Decision(kind="delta", content=part)
-                        elif delta.get("type") == "input_json_delta":
-                            index = event.get("index", 0)
-                            tool_blocks.setdefault(index, {"name": "", "args": ""})
-                            tool_blocks[index]["args"] += delta.get("partial_json") or ""
-                    elif event_type == "message_start":
-                        _merge_anthropic_usage(usage, (event.get("message") or {}).get("usage") or {})
-                    elif event_type == "message_delta":
-                        _merge_anthropic_usage(usage, event.get("usage") or {})
+                if not line.startswith("data:"):
+                    continue
+                try:
+                    event = json.loads(line[len("data:") :].strip())
+                except ValueError:
+                    continue
+                event_type = event.get("type")
+                if event_type == "content_block_start":
+                    block = event.get("content_block") or {}
+                    if block.get("type") == "text":
+                        text_parts.append(block.get("text") or "")
+                    elif block.get("type") == "tool_use":
+                        tool_blocks[event.get("index", 0)] = {
+                            "name": block.get("name") or "",
+                            "args": "",
+                        }
+                elif event_type == "content_block_delta":
+                    delta = event.get("delta") or {}
+                    if delta.get("type") == "text_delta":
+                        part = delta.get("text") or ""
+                        text_parts.append(part)
+                        yield Decision(kind="delta", content=part)
+                    elif delta.get("type") == "input_json_delta":
+                        index = event.get("index", 0)
+                        tool_blocks.setdefault(index, {"name": "", "args": ""})
+                        tool_blocks[index]["args"] += delta.get("partial_json") or ""
+                elif event_type == "message_start":
+                    _merge_anthropic_usage(usage, (event.get("message") or {}).get("usage") or {})
+                elif event_type == "message_delta":
+                    _merge_anthropic_usage(usage, event.get("usage") or {})
         latency_ms = int((time.perf_counter() - started) * 1000)
         if tool_blocks:
             tool_calls = [
