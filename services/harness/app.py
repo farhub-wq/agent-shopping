@@ -715,6 +715,8 @@ async def chat(
                 metrics.finish("error")
             raise
         else:
+            # 正常收尾兜底：final 事件已在上面按真实状态结算（finish 幂等），
+            # 走到这里说明流提前结束、未收到 final 事件，按 error 记账以保留告警可见性。
             if metrics is not None:
                 metrics.finish("error")
         finally:
