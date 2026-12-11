@@ -79,6 +79,22 @@ def test_parse_decision_multiple_tool_calls_becomes_plan():
     assert [step["tool"] for step in decision.steps] == ["inventory_check", "catalog_validate"]
 
 
+def test_parse_decision_keeps_reasoning_content():
+    """思考模式模型的 reasoning_content 必须保留，供下一轮回传上游。"""
+    final = parse_decision({"content": "答案", "reasoning_content": "推理过程"}, TOOLS)
+    assert final.reasoning == "推理过程"
+
+    tool = parse_decision(
+        {"tool_calls": [{"function": {"name": "inventory_check", "arguments": "{}"}}], "reasoning_content": "想想"},
+        TOOLS,
+    )
+    assert tool.kind == "tool"
+    assert tool.reasoning == "想想"
+
+    # 非思考模型不带该字段，保持空串
+    assert parse_decision({"content": "答案"}, TOOLS).reasoning == ""
+
+
 def test_parse_decision_rejects_unknown_tool():
     from shop_common.errors import ApiError
 
