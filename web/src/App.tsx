@@ -172,11 +172,17 @@ function Header({ session, onSession }: { session: Session | null; onSession: (s
 
 export default function App() {
   const [session, setSession] = useState<Session | null>(getSession());
+  // 会话恢复是否已有结论：未完成前页面不能按“已登录”去请求用户级数据，
+  // 否则请求会以匿名身份发出，容易把匿名会话当成当前用户的历史。
+  const [authReady, setAuthReady] = useState(false);
 
   useEffect(() => {
     // access token 只在内存里，刷新页面后已丢失；挂载时靠 refresh Cookie 恢复一次会话。
     // 失败也同步 state（置空），否则 header 会残留旧身份而页面已按 localStorage 判定未登录。
-    void refreshSession().then(setSession);
+    void refreshSession().then((restored) => {
+      setSession(restored);
+      setAuthReady(true);
+    });
   }, []);
   return (
     <BrowserRouter>
@@ -194,7 +200,7 @@ export default function App() {
           <Route path="/models" element={<ModelSettings />} />
           <Route path="/usage" element={<Usage />} />
           <Route path="/chargebacks" element={<Chargebacks />} />
-          <Route path="/agent" element={<Agent />} />
+          <Route path="/agent" element={<Agent session={session} authReady={authReady} />} />
         </Routes>
       </main>
       <footer className="footer">

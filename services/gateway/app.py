@@ -16,7 +16,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from redis.asyncio import Redis
-from shop_common.auth import Principal, create_internal_signature, create_token
+from shop_common.auth import (
+    ANON_PREFIX,
+    GUEST_USER_ID,
+    Principal,
+    create_internal_signature,
+    create_token,
+)
 from shop_common.auth import PrincipalDep as _PrincipalDep
 from shop_common.config import get_settings, validate_production_settings
 from shop_common.errors import ApiError, install_error_handlers
@@ -46,9 +52,8 @@ SERVICES = {
 
 RATE_LIMIT_PER_MINUTE = 120
 LOGIN_RATE_LIMIT_PER_MINUTE = 10
-# 匿名访客哨兵：auth.py 无 Bearer + 无签名头时返回 "guest"，
-# gateway 在此基础上按客户端 IP 哈希升级为 anon-{sha256} 身份
-GUEST_USER_ID = "guest"
+# 匿名访客哨兵统一由 shop_common.auth 定义，
+# gateway 在 guest 基础上按客户端 IP 哈希升级为 anon-{sha256} 身份
 
 
 async def _gateway_principal(request: Request, principal: _PrincipalDep) -> Principal:
@@ -60,7 +65,7 @@ async def _gateway_principal(request: Request, principal: _PrincipalDep) -> Prin
     anon_id 只在 gateway 签名头里生效，下游 harness 收到后按 user_id 自然隔离。
     """
     if principal.user_id == GUEST_USER_ID:
-        anon_id = f"anon-{hashlib.sha256(_client_ip(request).encode()).hexdigest()[:8]}"
+        anon_id = f"{ANON_PREFIX}{hashlib.sha256(_client_ip(request).encode()).hexdigest()[:8]}"
         return Principal(anon_id, principal.role, principal.tenant)
     return principal
 

@@ -1091,23 +1091,26 @@ class AgentRuntime:
             # 先记一条 assistant 消息（含全部 tool_calls），再逐 step 执行并回填 tool 结果，
             # 让消息历史对模型可见每一步的因果链（多 tool_calls 同属一轮 assistant 回合）。
             call_ids = [f"call_{uuid.uuid4().hex[:12]}" for _ in steps]
-            messages.append(
-                {
-                    "role": "assistant",
-                    "content": None,
-                    "tool_calls": [
-                        {
-                            "id": call_ids[index],
-                            "type": "function",
-                            "function": {
-                                "name": step["tool"],
-                                "arguments": json.dumps(step["args"], ensure_ascii=False),
-                            },
-                        }
-                        for index, step in enumerate(executed_steps)
-                    ],
-                }
-            )
+            assistant_message: dict[str, Any] = {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": call_ids[index],
+                        "type": "function",
+                        "function": {
+                            "name": step["tool"],
+                            "arguments": json.dumps(step["args"], ensure_ascii=False),
+                        },
+                    }
+                    for index, step in enumerate(executed_steps)
+                ],
+            }
+            # 思考模式模型要求下一轮把本轮 reasoning_content 原样带回，否则上游直接 400；
+            # 非思考模型该字段为空，不写入消息，避免给其它厂商传陌生字段。
+            if decision.reasoning:
+                assistant_message["reasoning_content"] = decision.reasoning
+            messages.append(assistant_message)
 
             for index, step in enumerate(executed_steps):
                 call_event = await ledger.append("tool.call", tool=step["tool"], args=step["args"])

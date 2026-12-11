@@ -41,6 +41,9 @@ class Decision:
     usage: dict[str, Any] = field(default_factory=dict)
     model: str = ""  # 产出该决策的模型名，供证据卡审计降级/熔断来源
     latency_ms: int = 0  # 本次模型调用的耗时，供用量记录汇总
+    # 思考模式模型（DeepSeek v4 系列等）在工具调用后要求把本轮 reasoning 原样回传，
+    # 缺了会被上游以 400 拒绝；非思考模型不返回该字段，保持空串即可。
+    reasoning: str = ""
 
 
 def parse_decision(message: dict[str, Any], tools: list[dict[str, Any]]) -> Decision:
@@ -51,8 +54,10 @@ def parse_decision(message: dict[str, Any], tools: list[dict[str, Any]]) -> Deci
     """
     allowed = {item["name"] for item in tools}
     calls = message.get("tool_calls") or []
+    # 思考模式模型会把推理过程放在 reasoning_content；工具调用后必须原样带回上游。
+    reasoning = message.get("reasoning_content") or ""
     if not calls:
-        return Decision(kind="final", content=message.get("content") or "")
+        return Decision(kind="final", content=message.get("content") or "", reasoning=reasoning)
     steps: list[dict[str, Any]] = []
     for call in calls:
         function = call.get("function") or {}
@@ -68,8 +73,8 @@ def parse_decision(message: dict[str, Any], tools: list[dict[str, Any]]) -> Deci
             raise ApiError("BAD_DECISION", f"工具 {name} 的参数必须是 JSON 对象")
         steps.append({"tool": name, "args": args})
     if len(steps) == 1:
-        return Decision(kind="tool", tool=steps[0]["tool"], args=steps[0]["args"])
-    return Decision(kind="plan", steps=steps)
+        return Decision(kind="tool", tool=steps[0]["tool"], args=steps[0]["args"], reasoning=reasoning)
+    return Decision(kind="plan", steps=steps, reasoning=reasoning)
 
 
 class LLMProvider:
@@ -325,6 +330,8 @@ class OpenAICompatibleProvider(LLMProvider):
     ) -> AsyncIterator[Decision]:
         payload = self._payload(system, messages, tools, stream=True)
         content_parts: list[str] = []
+        # 思考模式模型的推理增量单独累积，只回传上游、不当作最终答案吐给用户。
+        reasoning_parts: list[str] = []
         # 并行 tool_calls 的参数拆在多帧里，按 index 归位累积，避免串到同一工具的 args。
         tool_parts: dict[int, list[str]] = {}
         usage: dict[str, Any] = {}
@@ -352,6 +359,12 @@ class OpenAICompatibleProvider(LLMProvider):
                 # 声明 include_usage 后，最后一块带 usage 且无 choices，单独收下。
                 if chunk.get("usage"):
                     usage = chunk["usage"]
+                # 思考模式模型把推理过程放在 delta.reasoning_content，单独累积用于回传上游。
+                chunk_choices = chunk.get("choices") or []
+                if chunk_choices:
+                    reasoning_delta = (chunk_choices[0].get("delta") or {}).get("reasoning_content") or ""
+                    if reasoning_delta:
+                        reasoning_parts.append(reasoning_delta)
                 content_delta, tool_deltas = _openai_stream_delta(chunk)
                 if content_delta:
                     content_parts.append(content_delta)
@@ -363,13 +376,14 @@ class OpenAICompatibleProvider(LLMProvider):
                     if args_delta:
                         entry[1] += args_delta
         latency_ms = int((time.perf_counter() - started) * 1000)
+        reasoning = "".join(reasoning_parts)
         if tool_parts:
             # 组装成伪 message 交给 parse_decision 统一校验（单个 → tool，多个 → plan）。
             tool_calls = [
                 {"function": {"name": entry[0], "arguments": entry[1]}}
                 for entry in (tool_parts[index] for index in sorted(tool_parts))
             ]
-            decision = parse_decision({"tool_calls": tool_calls}, tools)
+            decision = parse_decision({"tool_calls": tool_calls, "reasoning_content": reasoning}, tools)
             decision.model = self.model
             decision.usage = usage
             decision.latency_ms = latency_ms
@@ -381,6 +395,7 @@ class OpenAICompatibleProvider(LLMProvider):
             model=self.model,
             usage=usage,
             latency_ms=latency_ms,
+            reasoning=reasoning,
         )
 
 

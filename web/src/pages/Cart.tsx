@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { api, cartItems, clearCart, money, saveCart, type CartItem } from "../api";
+import { safeUuid } from "../lib/uuid";
 
 export default function Cart() {
   const [items, setItems] = useState<CartItem[]>([]);
@@ -34,7 +35,7 @@ export default function Cart() {
       // 下单必须携带幂等键；同时用 busy 禁用按钮，避免提交期间重复点击产生多单。
       await api.checkout(
         { items: items.map((item) => ({ sku: item.sku, qty: item.qty })), address },
-        crypto.randomUUID(),
+        safeUuid(),
       );
       // 支付前先清空本地购物车；下单失败则保留，便于用户重试。
       clearCart();

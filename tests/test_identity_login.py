@@ -40,6 +40,29 @@ def test_login_returns_roles_from_db(client):
     assert "HttpOnly" in resp.headers["set-cookie"]
 
 
+def test_login_over_http_does_not_set_secure_cookie(client):
+    """回归：HTTP 访问下发 Secure Cookie 会被浏览器直接丢弃，表现为刷新页面即登出。"""
+    client.post("/auth/register", json={"phone": "13800000013", "password": "Passw0rd!"})
+    resp = client.post("/auth/login", json={"phone": "13800000013", "password": "Passw0rd!"})
+
+    assert resp.status_code == 200
+    cookies = resp.headers.get_list("set-cookie")
+    assert cookies and all("Secure" not in value for value in cookies)
+
+
+def test_login_over_https_keeps_secure_cookie(client):
+    # HTTPS 访问（代理透传 X-Forwarded-Proto）仍必须保留 Secure，不能为了能登录就一律降级
+    client.post("/auth/register", json={"phone": "13800000014", "password": "Passw0rd!"})
+    resp = client.post(
+        "/auth/login",
+        json={"phone": "13800000014", "password": "Passw0rd!"},
+        headers={"X-Forwarded-Proto": "https"},
+    )
+
+    assert resp.status_code == 200
+    assert any("Secure" in value for value in resp.headers.get_list("set-cookie"))
+
+
 def test_refresh_replay_is_rejected(client):
     client.post("/auth/register", json={"phone": "13800000011", "password": "Passw0rd!"})
     login = client.post("/auth/login", json={"phone": "13800000011", "password": "Passw0rd!"})

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   chatStream,
   api,
-  getSession,
+  type Session,
   type TraceStep,
   type AgentInfo,
   type AgentRunSummary,
@@ -13,6 +13,7 @@ import {
   type ModelProvider,
   type Conversation,
 } from "../api";
+import { safeUuid } from "../lib/uuid";
 
 interface Message {
   role: "user" | "assistant";
@@ -61,8 +62,7 @@ const QUICK_PROMPTS: Record<string, string[]> = {
   "ops-aftersales": ["看看待审核的售后工单", "这笔售后风险高吗？"],
 };
 
-export default function Agent() {
-  const session = getSession();
+export default function Agent({ session, authReady }: { session: Session | null; authReady: boolean }) {
   const [agents, setAgents] = useState<AgentInfo[]>([]);
   // 只有服务端确认当前技能可见后，才允许发起对话。
   const [agentsReady, setAgentsReady] = useState(false);
@@ -89,7 +89,7 @@ export default function Agent() {
   // 更早历史的分页游标：为空表示当前会话已加载到最早一条。
   const [messageCursor, setMessageCursor] = useState<string | null>(null);
   // 会话 id 在页面生命周期内固定，让多轮对话共享 Agent 的上下文与记忆。
-  const sessionId = useRef(`web-${crypto.randomUUID().slice(0, 8)}`);
+  const sessionId = useRef(`web-${safeUuid().slice(0, 8)}`);
   const agentsReadyRef = useRef(false);
   const busyRef = useRef(false);
   const splitPendingRef = useRef(false);
@@ -131,17 +131,30 @@ export default function Agent() {
       setAgents(visibleAgents);
       agentsReadyRef.current = true;
       setAgentsReady(true);
-      if (session) void loadConversations();
     }).catch((exc) => {
       agentsReadyRef.current = false;
       setAgentsReady(false);
       setError((exc as Error).message);
     });
-    // 加载模型提供商列表（仅登录用户）
-    if (session) {
-      api.listProviders().then((data) => setProviders(data.items || [])).catch((exc) => setError((exc as Error).message));
-    }
   }, []);
+
+  // 会话恢复有结论前不请求用户级数据：此时 access token 可能还没换回来，
+  // 请求会退化为匿名身份，返回的匿名会话会被误当成当前用户的历史。
+  useEffect(() => {
+    if (!authReady) return;
+    if (!session) {
+      // 未登录：清掉历史与会话态，页面上不再展示任何用户会话
+      setConversations([]);
+      setProviders([]);
+      setConversationId(undefined);
+      setMessages([]);
+      setMessageCursor(null);
+      return;
+    }
+    void loadConversations();
+    // 加载模型提供商列表（仅登录用户）
+    api.listProviders().then((data) => setProviders(data.items || [])).catch((exc) => setError((exc as Error).message));
+  }, [authReady, session?.user_id]);
 
   async function loadConversations() {
     const requestId = ++listRequestRef.current;
@@ -195,7 +208,7 @@ export default function Agent() {
     if (busyRef.current || splitPendingRef.current) return;
     historyRequestRef.current += 1;
     // 新窗口 = 新 Redis 会话 + 新数据库会话：旧历史仍可回看，但不再占用本轮上下文。
-    sessionId.current = `web-${crypto.randomUUID().slice(0, 8)}`;
+    sessionId.current = `web-${safeUuid().slice(0, 8)}`;
     setConversationId(undefined);
     setMessages([]);
     setMessageCursor(null);

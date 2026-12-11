@@ -2138,3 +2138,48 @@ async def test_replay_normalizes_fallback_before_appending_tool_errors(monkeypat
     assert resumed.answer.startswith("注意：续跑中有 1 次工具调用失败。\n")
     assert FALLBACK_MESSAGE in resumed.answer
 
+
+@pytest.mark.asyncio
+async def test_tool_loop_echoes_reasoning_content_back_to_model(monkeypatch):
+    """思考模式模型要求下一轮把本轮 reasoning_content 原样回传，否则上游返回 400。"""
+    import harness.core.runtime as rt
+
+    monkeypatch.setattr(rt, "TraceLedger", _FakeLedger)
+    provider = _StepProvider(
+        [
+            [Decision(kind="tool", tool="echo", args={"text": "hi"}, reasoning="先想一想", model="fake")],
+            [Decision(kind="final", content="好了", model="fake")],
+        ]
+    )
+    runtime = _runtime(provider)
+
+    result = await runtime.run("t", "hi", ToolContext("u1", "customer", "d", "s1", "reasoning-echo"))
+
+    assert result.status == "completed"
+    second_messages = provider.inputs[1][1]
+    assistant = [m for m in second_messages if m.get("role") == "assistant" and m.get("tool_calls")]
+    assert assistant
+    assert assistant[0]["reasoning_content"] == "先想一想"
+
+
+@pytest.mark.asyncio
+async def test_tool_loop_omits_reasoning_for_non_thinking_models(monkeypatch):
+    """非思考模型不产出 reasoning，不能给上游塞陌生字段。"""
+    import harness.core.runtime as rt
+
+    monkeypatch.setattr(rt, "TraceLedger", _FakeLedger)
+    provider = _StepProvider(
+        [
+            [Decision(kind="tool", tool="echo", args={"text": "hi"}, model="fake")],
+            [Decision(kind="final", content="好了", model="fake")],
+        ]
+    )
+    runtime = _runtime(provider)
+
+    await runtime.run("t", "hi", ToolContext("u1", "customer", "d", "s1", "no-reasoning"))
+
+    second_messages = provider.inputs[1][1]
+    assistant = [m for m in second_messages if m.get("role") == "assistant" and m.get("tool_calls")]
+    assert assistant
+    assert "reasoning_content" not in assistant[0]
+
