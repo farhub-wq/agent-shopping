@@ -206,16 +206,30 @@ def _primary_role(roles: list[str]) -> str:
     return max(roles, key=_ROLE_PRIORITY.index) if roles else "customer"
 
 
-def _set_session_cookies(response: Response, refresh_raw: str, csrf: str) -> None:
+def _request_is_secure(request: Request) -> bool:
+    """按浏览器真实访问协议决定 Cookie 是否加 Secure。
+
+    不能用 ENV=prod 直接判定：浏览器会丢弃在 HTTP 页面上收到的 Secure Cookie，
+    刷新页面时 shop_refresh/shop_csrf 都不存在，表现为「一刷新就登出」。
+    经反向代理时以 X-Forwarded-Proto 为准，直连时回退到本次请求的 scheme。
+    """
+    forwarded = request.headers.get("x-forwarded-proto", "")
+    proto = forwarded.split(",")[0].strip().lower()
+    if proto:
+        return proto == "https"
+    return request.url.scheme == "https"
+
+
+def _set_session_cookies(response: Response, refresh_raw: str, csrf: str, *, secure: bool) -> None:
     # refresh 走 HttpOnly Cookie，JS 读不到；csrf 非 HttpOnly，前端读取后回放到 X-CSRF-Token
     # path 限定为 /api/auth：浏览器只把凭证发给网关的认证路由，不随业务请求带出去
-    refresh_options = {"samesite": "lax", "secure": settings.env == "prod", "max_age": settings.refresh_ttl_seconds, "path": "/api/auth"}
+    refresh_options = {"samesite": "lax", "secure": secure, "max_age": settings.refresh_ttl_seconds, "path": "/api/auth"}
     # CSRF 需要被前端页面读取（双提交），path 不能限定在 /api/auth，
     # 否则刷新页面后 /ops 等页面读不到 Cookie，access token 无法恢复
     csrf_options = {**refresh_options, "path": "/"}
     # 兼容旧版本写入的 /api/auth path：先让旧 Cookie 过期，避免浏览器里同名 Cookie 存在两个
     # path 时读到旧值，导致刷新后 CSRF 校验失败
-    response.set_cookie("shop_csrf", "", max_age=0, path="/api/auth", httponly=False, samesite="lax", secure=settings.env == "prod")
+    response.set_cookie("shop_csrf", "", max_age=0, path="/api/auth", httponly=False, samesite="lax", secure=secure)
     response.set_cookie("shop_refresh", refresh_raw, httponly=True, **refresh_options)
     response.set_cookie("shop_csrf", csrf, httponly=False, **csrf_options)
 
@@ -311,7 +325,7 @@ async def login(body: LoginReq, request: Request, response: Response) -> dict[st
                 tenant=user.tenant_id,
             )
         await session.commit()
-    _set_session_cookies(response, refresh_raw, secrets.token_urlsafe(24))
+    _set_session_cookies(response, refresh_raw, secrets.token_urlsafe(24), secure=_request_is_secure(request))
     return _session_body(user, roles)
 
 
@@ -335,7 +349,7 @@ async def refresh(request: Request, response: Response) -> dict[str, Any]:
         token.revoked_at = now
         new_raw = await _new_refresh_row(session, user.id, request, rotated_from=token.id)
         await session.commit()
-    _set_session_cookies(response, new_raw, secrets.token_urlsafe(24))
+    _set_session_cookies(response, new_raw, secrets.token_urlsafe(24), secure=_request_is_secure(request))
     return _session_body(user, roles)
 
 

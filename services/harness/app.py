@@ -12,7 +12,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from redis.asyncio import Redis
 from shop_common.audit import publish_audit
-from shop_common.auth import PrincipalDep
+from shop_common.auth import PrincipalDep, is_anonymous_user
 from shop_common.config import (
     COMMON_SECRETS,
     RUNNER_SECRETS,
@@ -546,12 +546,15 @@ async def chat(
         if principal.role not in manifest.allowed_roles:
             raise ApiError("FORBIDDEN", f"技能 {skill_name} 不对角色 {principal.role} 开放")
     # 访客只用环境默认/离线模型，会话与用量都不落库，保持既有匿名体验。
-    is_guest = principal.user_id == "guest"
+    # 注意网关会把匿名身份改写成 anon-<IP哈希>，不能只判断字面量 guest，
+    # 否则匿名对话会被真实落库，同 IP 的其他访客能在历史里读到别人的对话。
+    is_guest = is_anonymous_user(principal.user_id)
 
     provider = build_provider(redis)
     provider_id: str | None = None
     provider_model: str | None = None
-    conversation_id = payload.conversation_id
+    # 匿名请求同样忽略 conversation_id：既不能续写他人会话，也不产生新的持久会话。
+    conversation_id = None if is_guest else payload.conversation_id
     # 回灌内容：Redis 工作记忆过期后，用会话摘要把上一段上下文接回来。
     backfill: tuple[str, list[str]] | None = None
 
@@ -991,6 +994,10 @@ async def list_conversations(
     page: int = Query(1, ge=1),
     size: int = Query(20, ge=1, le=100),
 ) -> dict[str, Any]:
+    # 匿名访客（含网关派生的 anon-*）不落会话，也不返回任何历史：
+    # 匿名身份只按 IP 派生，若放行会把同一出口下不同访客的对话互相暴露。
+    if is_anonymous_user(principal.user_id):
+        return {"items": [], "page": page, "size": size, "total": 0}
     filters = [Conversation.user_id == principal.user_id, Conversation.tenant_id == principal.tenant]
     if skill:
         filters.append(Conversation.skill == skill)
@@ -1008,6 +1015,9 @@ async def list_conversations(
 
 
 async def _owned_conversation(session, conversation_id: str, principal) -> Conversation:
+    # 匿名身份不持有任何持久会话，直接拒绝，避免同 IP 的访客互相读取消息与归档
+    if is_anonymous_user(principal.user_id):
+        raise ApiError("FORBIDDEN", "无权访问该会话")
     conv = await session.get(Conversation, conversation_id)
     if conv is None or conv.user_id != principal.user_id or conv.tenant_id != principal.tenant:
         raise ApiError("FORBIDDEN", "无权访问该会话")

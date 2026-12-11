@@ -498,12 +498,25 @@ export function refreshSession(): Promise<Session | null> {
 
 async function doRefresh(): Promise<Session | null> {
   const csrf = csrfToken();
-  if (!csrf) return null;
-  const response = await fetch("/api/auth/refresh", {
-    method: "POST",
-    credentials: "include",
-    headers: { "X-CSRF-Token": csrf },
-  });
+  if (!csrf) {
+    // 没有 CSRF Cookie 说明浏览器没存下会话 Cookie（或已过期），续期根本无法发起。
+    // 只返回 null 而保留 localStorage 快照，会让页面继续以已登录渲染、请求却按匿名发出，
+    // 所以这里必须把本地快照一并清掉，保证 UI 状态与真实凭证一致。
+    clearSession();
+    return null;
+  }
+  let response: Response;
+  try {
+    response = await fetch("/api/auth/refresh", {
+      method: "POST",
+      credentials: "include",
+      headers: { "X-CSRF-Token": csrf },
+    });
+  } catch {
+    // 网络异常同样无法证明登录态有效：清掉快照，避免展示陈旧身份
+    clearSession();
+    return null;
+  }
   if (!response.ok) {
     clearSession();
     return null;

@@ -412,6 +412,46 @@ async def test_auto_stream_emits_only_one_fallback_for_repeated_fallback_route(c
 
 
 @pytest.mark.asyncio
+async def test_anonymous_chat_does_not_persist_conversation(chat_api):
+    # 网关会把匿名身份从 guest 改写为 anon-<IP哈希>：两者都必须按访客处理，
+    # 否则匿名对话会真实落库，同 IP 的其他访客能在历史会话里读到别人的对话。
+    anon = Principal("anon-1234abcd", "customer", "tenant-1")
+
+    response = await harness_app.chat(
+        "auto",
+        harness_app.ChatRequest(message="查库存", conversation_id="conv-of-someone-else"),
+        anon,
+        stream=False,
+    )
+
+    assert response["conversation_id"] is None
+    chat_api.get_session_factory.assert_not_called()
+    chat_api.append.assert_not_called()
+    chat_api.persist.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("user_id", ["guest", "anon-1234abcd"])
+async def test_list_conversations_returns_empty_for_anonymous(user_id):
+    # 匿名身份没有持久会话，也不能读到任何历史（含其他同 IP 访客留下的旧记录）
+    result = await harness_app.list_conversations(
+        Principal(user_id, "customer", "default"), page=1, size=20
+    )
+
+    assert result == {"items": [], "page": 1, "size": 20, "total": 0}
+
+
+@pytest.mark.asyncio
+async def test_anonymous_cannot_read_conversation():
+    with pytest.raises(ApiError) as exc:
+        await harness_app._owned_conversation(
+            None, "conv-1", Principal("anon-1234abcd", "customer", "default")
+        )
+
+    assert exc.value.status_code == 403
+
+
+@pytest.mark.asyncio
 async def test_auto_nonstream_returns_root_fields_and_persists_conversation(chat_api):
     response = await harness_app.chat(
         "auto", harness_app.ChatRequest(message="查库存"), CUSTOMER, stream=False

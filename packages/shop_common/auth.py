@@ -17,6 +17,16 @@ settings = get_settings()
 TOKEN_ISSUER = "shop-agent"
 TOKEN_AUDIENCE = "shop-web"
 
+# 访客身份：本地直连哨兵为 guest，网关会按客户端 IP 派生 anon-<hash>。
+# 两者都属于「未登录」，用户级数据（会话/记忆/配额）不能按它们落库。
+GUEST_USER_ID = "guest"
+ANON_PREFIX = "anon-"
+
+
+def is_anonymous_user(user_id: str | None) -> bool:
+    """判断是否为匿名访客身份；匿名身份之间不共享任何持久数据。"""
+    return not user_id or user_id == GUEST_USER_ID or user_id.startswith(ANON_PREFIX)
+
 
 def create_token(*, user_id: str, role: str = "customer", tenant: str = "default") -> str:
     now = datetime.now(UTC)
@@ -167,10 +177,10 @@ def principal_from_signed_headers(
 ) -> Principal:
     """只按签名身份头解析主体：供 runner 等不接收 Bearer JWT 的服务复用。"""
     if not user_id:
-        return Principal("guest", "customer", "default")
+        return Principal(GUEST_USER_ID, "customer", "default")
     if not trusted:
         # 未开启信任时身份头一律不生效，降级为访客而不是报错，保证直连调试仍可用
-        return Principal("guest", "customer", "default")
+        return Principal(GUEST_USER_ID, "customer", "default")
     if not signature or not request_id:
         raise ApiError("UNAUTHORIZED", "身份头缺少签名")
     if not verify_internal_signature(
