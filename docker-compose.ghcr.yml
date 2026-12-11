@@ -26,6 +26,9 @@ services:
   gateway:
     image: ${REGISTRY_IMAGE:-ghcr.io/farhub-wq/agent-shopping}/gateway:${IMAGE_TAG:-main}
     build: !reset null
+  audit:
+    image: ${REGISTRY_IMAGE:-ghcr.io/farhub-wq/agent-shopping}/audit:${IMAGE_TAG:-main}
+    build: !reset null
   web:
     image: ${REGISTRY_IMAGE:-ghcr.io/farhub-wq/agent-shopping}/web:${IMAGE_TAG:-main}
     build: !reset null
